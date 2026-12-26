@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Fastest answer: race replay</title>
+<style>
+:root{color-scheme:light;--bg:#fff;--ink:#191919;--soft:#5f5f5f;--line:#d9d9d9;--wall:#3a3a3a;--model:#257de0;--after:#f47230;--route:#9dc8f7;--cell:#eef4fb}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#191919;--ink:#efefef;--soft:#a8a8a8;--line:#3d3d3d;--wall:#777;--model:#338ced;--after:#e76624;--route:#1b64be;--cell:#22303f}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif}
+main{max-width:1240px;margin:0 auto;padding:24px 28px 48px}
+h1{font-size:26px;margin:0 0 4px}
+h2{font-size:19px;margin:0 0 2px}
+p{margin:0;color:var(--soft)}
+.controls{display:flex;flex-wrap:wrap;gap:14px;align-items:center;margin:18px 0 10px}
+select,button{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:6px 10px;max-width:100%}
+button{min-width:84px;cursor:pointer}
+input[type=range]{flex:1;min-width:180px;accent-color:var(--model)}
+output{font-variant-numeric:tabular-nums;min-width:64px;text-align:right}
+.key{display:flex;flex-wrap:wrap;gap:20px;font-size:15px;color:var(--soft);margin-bottom:8px}
+.key span{display:inline-flex;align-items:center;gap:7px}
+.key svg{flex:none}
+.race{display:grid;grid-template-columns:250px minmax(0,1fr);gap:28px;padding:18px 0;border-top:1px solid var(--line)}
+.race svg{display:block;width:100%;height:auto}
+.outcome{color:var(--ink);min-height:1.45em}
+.trace{font-size:14px;overflow-wrap:anywhere}
+text{fill:var(--ink);font:16px system-ui,sans-serif}
+text.soft{fill:var(--soft);font-size:15px}
+table{border-collapse:collapse;width:100%;margin-top:8px;font-variant-numeric:tabular-nums}
+th,td{text-align:right;padding:7px 10px;border-bottom:1px solid var(--line);font-weight:400}
+th{color:var(--soft);font-size:15px}
+th:first-child,td:first-child{text-align:left}
+.scroll{overflow-x:auto}
+pre{font:14px/1.45 ui-monospace,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere;margin:10px 0 0}
+.map p{color:var(--ink)}
+#tip{position:fixed;pointer-events:none;background:var(--ink);color:var(--bg);padding:6px 9px;border-radius:5px;font-size:14px;display:none;max-width:280px}
+@media (max-width:760px){main{padding:20px 16px 40px}.race{grid-template-columns:minmax(0,1fr);gap:14px}.map{max-width:250px}}
+</style>
+</head>
+<body>
+<main>
+<h1>Three agents, one answer</h1>
+<p id="intro"></p>
+<div class="controls">
+  <label>Task <select id="map"></select></label>
+  <button id="play">Play</button>
+  <input type="range" id="time" min="0" max="1000" value="1000" aria-label="Race time">
+  <output id="clock"></output>
+</div>
+<div class="key">
+  <span><svg width="26" height="12"><rect width="26" height="12" rx="3" fill="var(--model)"/></svg>Model call</span>
+  <span><svg width="26" height="12"><rect width="26" height="12" rx="3" fill="var(--after)"/></svg>Model call after the decision</span>
+  <span><svg width="12" height="16"><rect x="4" width="3" height="16" fill="var(--ink)"/></svg>Tool call</span>
+  <span><svg width="12" height="16"><path d="M6 0V16" stroke="var(--ink)" stroke-dasharray="3 3" stroke-width="2"/></svg>Decision</span>
+</div>
+<div id="races"></div>
+<div style="border-top:1px solid var(--line);padding-top:18px">
+  <h2 id="tabletitle"></h2>
+  <div class="scroll"><table id="table"></table></div>
+</div>
+</main>
+<div id="tip" role="status"></div>
+<script>
+const D = /*DATA*/null;
+const $ = id => document.getElementById(id);
+const NS = "http://www.w3.org/2000/svg";
+const ROLES = ["fast", "verified", "explorer"];
+const ARM = {
+  "first_arrival.drain": "First answer",
+  "first_verified.drain": "First legal answer",
+  "first_verified.abort": "First legal answer, streams closed",
+  "wait_all.drain": "Best of all three",
+  "solo.drain": "explorer alone",
+  "solo_retry.drain": "explorer alone, one retry",
+  "fast_retry.drain": "fast alone, one retry"
+};
+const picked = ["first_arrival.drain", "first_verified.abort"];
+const sec = ms => (ms / 1000).toFixed(2) + " s";
+const num = n => n.toLocaleString("en-US");
+let shown = [], end = 1, playing = 0;
+
+function el(parent, tag, attrs, text) {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (text !== undefined) e.textContent = text;
+  parent.append(e);
+  return e;
+}
+function tip(node, text) {
+  node.addEventListener("pointermove", ev => {
+    const t = $("tip"); t.textContent = text; t.style.display = "block";
+    t.style.left = Math.min(ev.clientX + 14, innerWidth - 290) + "px"; t.style.top = ev.clientY + 16 + "px";
+  });
+  node.addEventListener("pointerleave", () => $("tip").style.display = "none");
+}
+function walk(moves) {
+  const S = {U: [-1, 0], D: [1, 0], L: [0, -1], R: [0, 1]}, out = [[0, 0]];
+  for (const m of moves) { const [r, c] = out[out.length - 1]; out.push([r + S[m][0], c + S[m][1]]); }
+  return out;
+}
+const RESULT = {longer: "legal, but a cheaper route exists", optimal: "cheapest route", correct: "right rows", wrong: "the query runs but returns the wrong rows", unknown: "not finished"};
+
+function verdict(run, w) {
+  if (w.result !== "invalid") return RESULT[w.result];
+  if (D.maps[run.map].text) return "the query fails the check";
+  const m = D.maps[run.map], path = walk(w.moves);
+  if (path.some(([r, c]) => !(m.cells[r] && m.cells[r][c]))) return "the route crosses a wall or leaves the map";
+  return path.some(([r, c]) => r === m.k[0] && c === m.k[1]) ? "the route stops before the end" : "the route never visits K";
+}
+function sentence(run) {
+  const w = run.rows.find(r => r.state === "selected");
+  if (!w) return "No answer was accepted.";
+  let s = `${w.role} selected at ${sec(run.decided)}: ${verdict(run, w)}.`;
+  if (run.waste) s += ` ${num(run.waste)} tokens wasted`;
+  if (run.overrun > 50) s += `, losing calls ran ${sec(run.overrun)} longer`;
+  return run.waste ? s + "." : s;
+}
+function drawQuery(host, q, run, now) {
+  const w = run.rows.find(r => r.state === "selected"), ask = document.createElement("p"), sql = document.createElement("pre");
+  ask.textContent = `${q.text} Return: ${q.columns}.`;
+  sql.textContent = w && now >= run.decided ? w.moves : "";
+  host.replaceChildren(ask, sql);
+}
+function drawMap(host, m, run, now) {
+  if (m.text) return drawQuery(host, m, run, now);
+  host.replaceChildren();
+  const n = m.cells.length, u = 240 / n, svg = el(host, "svg", {viewBox: "0 0 244 244", role: "img", "aria-label": "Map with the selected route"});
+  const g = el(svg, "g", {transform: "translate(2 2)"});
+  const each = fn => m.cells.forEach((row, r) => row.forEach((v, c) => fn(v, r, c, r === m.k[0] && c === m.k[1])));
+  each((v, r, c) => el(g, "rect", {x: c * u, y: r * u, width: u - 2, height: u - 2, rx: 3, fill: v ? "var(--cell)" : "var(--wall)"}));
+  const w = run.rows.find(r => r.state === "selected");
+  if (w && now >= run.decided) {
+    const pts = walk(w.moves).filter(([r, c]) => r > -2 && c > -2 && r <= n && c <= n);
+    el(g, "polyline", {points: pts.map(([r, c]) => `${c * u + u / 2 - 1},${r * u + u / 2 - 1}`).join(" "), fill: "none",
+      stroke: "var(--route)", "stroke-width": u * .42, "stroke-linejoin": "round", "stroke-linecap": "round"});
+  }
+  each((v, r, c, k) => {
+    if (k) el(g, "rect", {x: c * u + 1, y: r * u + 1, width: u - 4, height: u - 4, rx: 3, fill: "none", stroke: "var(--ink)", "stroke-width": 3});
+    if (v) el(g, "text", {x: c * u + u / 2 - 1, y: r * u + u / 2 + 5, "text-anchor": "middle"}, k ? "K" : v);
+  });
+}
+function drawTime(host, run, now) {
+  host.replaceChildren();
+  const W = Math.max(300, host.clientWidth), L = W < 560 ? 70 : 96, R = W < 560 ? 132 : 176, x = ms => L + (W - L - R) * ms / end;
+  const svg = el(host, "svg", {viewBox: `0 0 ${W} 214`, role: "img", "aria-label": "Timeline of model and tool calls"});
+  const step = [100, 200, 500, 1000, 2000, 5000, 10000, 20000, 60000].find(s => (W - L - R) * s / end >= 64) || 120000;
+  for (let t = 0; t <= end; t += step) {
+    el(svg, "path", {d: `M${x(t)} 8V176`, stroke: "var(--line)"});
+    el(svg, "text", {x: x(t), y: 198, "text-anchor": t ? "middle" : "start", class: "soft"}, step < 1000 ? (t / 1000).toFixed(1) + " s" : t / 1000 + " s");
+  }
+  ROLES.forEach((role, i) => {
+    const rows = run.rows.filter(r => r.role === role), row = rows[rows.length - 1], y = 20 + i * 54;
+    if (!row) return;
+    el(svg, "text", {x: 0, y: y + 20}, role);
+    for (const [name, a, b, inp, out] of rows.flatMap(r => r.steps)) {
+      if (a > now) continue;
+      const stop = Math.min(b, now), label = `${name === "chat" ? "Model call" : name}, ${sec(a)} to ${sec(b)}` + (name === "chat" ? `, ${num(inp)} in, ${num(out)} out` : "");
+      if (name === "chat") {
+        const cut = row.state === "selected" || row.state === "rejected" ? stop : Math.min(stop, Math.max(a, run.decided));
+        if (cut > a) tip(el(svg, "rect", {x: x(a), y, width: Math.max(2, x(cut) - x(a) - 2), height: 28, rx: 4, fill: "var(--model)"}), label);
+        if (stop > cut) tip(el(svg, "rect", {x: x(cut), y, width: Math.max(2, x(stop) - x(cut)), height: 28, rx: 4, fill: "var(--after)"}), label);
+      } else {
+        tip(el(svg, "rect", {x: x(a) - 1.5, y: y - 5, width: 3, height: 38, fill: "var(--ink)"}), label);
+      }
+    }
+    if (now >= Math.max(row.end, run.decided)) {
+      const s = {selected: "selected", rejected: "not selected", late: "answered too late", cancelled: "stopped", error: "failed"}[row.state];
+      el(svg, "text", {x: W - R + 14, y: y + 20, class: "soft"}, s + (rows.length > 1 ? " on retry" : "") + (row.waste ? `, ${num(row.waste)} tok` : ""));
+    }
+  });
+  if (now >= run.decided) el(svg, "path", {d: `M${x(run.decided)} 2V180`, stroke: "var(--ink)", "stroke-width": 2, "stroke-dasharray": "5 4"});
+}
+function paint() {
+  const now = end * $("time").value / 1000;
+  $("clock").textContent = sec(now);
+  shown.forEach(s => {
+    drawMap(s.map, D.maps[s.run.map], s.run, now);
+    drawTime(s.time, s.run, now);
+    s.out.textContent = now >= s.run.released ? sentence(s.run) : now >= s.run.decided ? "Decision made." : "Running.";
+  });
+}
+function load() {
+  const [map, rep] = $("map").value.split("/").map(Number);
+  const here = D.runs.filter(r => r.map === map && r.rep === rep), find = a => here.find(r => r.arm === a);
+  const spare = here.filter(r => !picked.includes(r.arm));
+  const runs = picked.map(a => find(a) || spare.shift());
+  end = Math.max(...here.map(r => r.released)) * 1.02;
+  $("races").replaceChildren();
+  shown = runs.map((run, i) => {
+    const box = document.createElement("section"); box.className = "race";
+    box.innerHTML = '<div class="map"></div><div><h2></h2><p class="outcome"></p><div class="time"></div><p class="trace"></p></div>';
+    const sel = document.createElement("select"); sel.setAttribute("aria-label", "Policy");
+    for (const a in ARM) if (find(a)) sel.add(new Option(ARM[a], a, false, a === run.arm));
+    sel.onchange = () => { picked[i] = sel.value; load(); };
+    box.querySelector("h2").append(sel);
+    if (run.trace) box.querySelector(".trace").textContent = "Sentry trace " + run.trace;
+    $("races").append(box);
+    return {run, map: box.querySelector(".map"), time: box.querySelector(".time"), out: box.querySelector(".outcome")};
+  });
+  paint();
+}
+function play() {
+  if (playing) { cancelAnimationFrame(playing); playing = 0; $("play").textContent = "Play"; return; }
+  const from = +$("time").value >= 1000 ? 0 : +$("time").value, span = Math.max(6000, Math.min(end, 14000)), t0 = performance.now();
+  $("play").textContent = "Pause";
+  const tick = t => {
+    const v = from + (t - t0) / span * 1000;
+    $("time").value = Math.min(1000, v); paint();
+    if (v < 1000) playing = requestAnimationFrame(tick); else { playing = 0; $("play").textContent = "Play"; }
+  };
+  playing = requestAnimationFrame(tick);
+}
+function table() {
+  const R = D.report, head = ["Setting", "Best answer", "Passed the check, not the best", "Failed the check", "No answer", "Decision p50", "Decision p90", "After decision p50", "Wasted tokens"];
+  $("tabletitle").textContent = `${num(R.races)} runs`;
+  const t = $("table"), tr = t.createTHead().insertRow();
+  head.forEach(h => { const c = document.createElement("th"); c.textContent = h; tr.append(c); });
+  const body = t.createTBody();
+  const lines = [...Object.entries(R.arms), ...Object.entries(R.small.arms).map(([a, s]) => [a, s, "Small maps: "]), ...Object.entries(R.sql.arms).map(([a, s]) => [a, s, "SQL: "])];
+  for (const [a, s, where = ""] of lines) {
+    const r = body.insertRow(), label = ARM[a];
+    [where ? where + label[0].toLowerCase() + label.slice(1) : label, `${s.optimal + s.correct}/${s.n}`, s.longer + s.wrong, s.invalid, s.abstain, sec(s.decided_p50), sec(s.decided_p90), sec(s.overrun_p50), num(s.waste)]
+      .forEach(v => r.insertCell().textContent = v);
+  }
+}
+if (!D || !D.runs || !D.runs.length) {
+  $("intro").textContent = "This page has no race data. Build it with: python -m fastest_answer viewer RUNS -o OUT";
+} else {
+  const R = D.report;
+  $("intro").textContent = "Routes must pass through K, and the cheapest legal one is best. SQL answers are compared with a reference query. " +
+    (R.model === "scripted" ? "Scripted rehearsal data, no model was called." : `Model: ${R.model}.`);
+  const seen = new Set();
+  const reps = [...new Set(D.runs.map(r => r.rep))].sort((a, b) => a - b);
+  D.runs.forEach(r => seen.add(r.map + "/" + r.rep));
+  [...seen].sort((a, b) => parseInt(a) - parseInt(b)).forEach(v => {
+    const [m, rep] = v.split("/");
+    $("map").add(new Option(`${m} (${D.maps[m].level})` + (R.reps > 1 ? `, repetition ${reps.indexOf(+rep) + 1}` : ""), v));
+  });
+  $("map").value = R.example.map + "/" + R.example.rep;
+  $("map").onchange = load; $("time").oninput = paint; $("play").onclick = play;
+  table(); load();
+  addEventListener("resize", paint);
+}
+</script>
+</body>
+</html>
