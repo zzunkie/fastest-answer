@@ -2,7 +2,7 @@
 
 Three Claude agents receive the same task and race to answer it. The main task is a weighted grid: return the cheapest route from the top left to the bottom right that passes through a checkpoint. A coordinator picks one answer. Every race is one Sentry trace, and the same milliseconds go to a local run file that feeds the report and the replay page.
 
-The [replay page](https://fastest-answer.vercel.app) shows every race of the runs described in the DEV post.
+The [replay page](https://fastest-answer.vercel.app) shows every race of the runs described in the [DEV post](https://dev.to/zzunkie/i-raced-three-ai-agents-for-the-fastest-answer-sentry-showed-that-one-was-enough-4jl8).
 
 | Agent | Tools | Model calls |
 |---|---|---|
